@@ -1,9 +1,3 @@
-// PDF.js logs parser warnings through console.warn — in the pi TUI that noise
-// interleaves with the interface (e.g. "Warning: getHexString - ignoring
-// invalid character: 109", "Warning: Indexing all PDF objects"). Malformed
-// real-world PDFs hit both; extraction still succeeds, so the only symptom is
-// the leaked stderr. pdfToText must silence PDF.js below WARNINGS.
-
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
