@@ -16,7 +16,7 @@
 // transcript view (fetchView) carries over untouched.
 
 import { fetchContent } from "./fetch.ts";
-import { assertPublicTarget } from "./handlers/handler.ts";
+import { assertPublicTarget } from "./handlers/ssrf-guard.ts";
 import { crawlUvAvailable, crawlViaUv, warmCrawlUv, type DriverPage, type DriverOutput } from "./crawl-uv.ts";
 
 // ── Budgets — the contract every adapter satisfies ──────────────────────────

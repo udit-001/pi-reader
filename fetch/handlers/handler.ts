@@ -1,11 +1,17 @@
-import { lookup as lookupCb } from "node:dns";
-import { lookup } from "node:dns/promises";
-import { Agent, fetch as undiciFetch } from "undici";
+import { fetch as undiciFetch } from "undici";
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { isIP } from "node:net";
 import { join } from "node:path";
 import { htmlToMarkdown } from "./html.ts";
 import { loadConfig } from "../../config.ts";
+import { curlGetText } from "../curl-fetch.ts";
+import { FetchError } from "./errors.ts";
+import { MAX_REDIRECTS, redirectTarget, assertPublicTarget, guardedDispatcher } from "./ssrf-guard.ts";
+
+// Re-exported for the pipeline's importers — FetchError lives in errors.ts,
+// the SSRF guard in ssrf-guard.ts; this module stays their single import path
+// for handlers.
+export { FetchError } from "./errors.ts";
+export { assertPublicTarget, resolveValidatedHost, isPrivateIp, MAX_REDIRECTS, redirectTarget } from "./ssrf-guard.ts";
 
 export type FetchMode = "light" | "full";
 
@@ -53,7 +59,6 @@ const UA = "Mozilla/5.0 (compatible; pi-reader/0.3)";
 const TEXT_CAP = 5 * 1024 * 1024; // 5MB of text is already absurd for an LLM cache
 const DOWNLOAD_CAP = 100 * 1024 * 1024;
 const TIMEOUT_MS = 30_000;
-const DNS_TIMEOUT_MS = 5_000;
 
 /**
  * Ceiling for one whole fetch, by mode.
@@ -62,136 +67,6 @@ const DNS_TIMEOUT_MS = 5_000;
  */
 export const FETCH_DEADLINE_MS: Record<FetchMode, number> = { light: 90_000, full: 300_000 };
 
-export class FetchError extends Error {
-  status?: number;
-  constructor(message: string, status?: number) {
-    super(message);
-    this.status = status;
-  }
-}
-
-export function isPrivateIp(ip: string): boolean {
-  if (ip.startsWith("::ffff:")) ip = ip.slice(7); // v4-mapped v6
-  if (isIP(ip) === 4) {
-    const parts = ip.split(".").map(Number);
-    const a = parts[0] ?? 0;
-    const b = parts[1] ?? 0;
-    return (
-      a === 0 ||
-      a === 10 ||
-      a === 127 ||
-      (a === 100 && b >= 64 && b <= 127) ||
-      (a === 169 && b === 254) ||
-      (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168)
-    );
-  }
-  const low = ip.toLowerCase();
-  return low === "::" || low === "::1" || /^f[cd]/.test(low) || /^fe[89ab]/.test(low);
-}
-
-/**
- * Resolve `host` once and validate every answer; returns the validated addresses.
- * Throws on loopback hostnames, private answers (unless allowed), and lookup
- * failures (fail-closed: an unvalidated host must not reach the transport).
- */
-export async function resolveValidatedHost(
-  url: URL,
-  allowPrivateNetwork: boolean = loadConfig()?.allowPrivateNetwork === true,
-): Promise<string[]> {
-  const blocked = (why: string) =>
-    new FetchError(`Blocked: ${why}. Set "allowPrivateNetwork": true in pi-reader.json to permit private-network fetches.`);
-  const host = url.hostname.replace(/^\[|\]$/g, "");
-  if (host === "localhost" || host.endsWith(".localhost")) throw blocked(`${host} is loopback`);
-  if (isIP(host)) {
-    if (!allowPrivateNetwork && isPrivateIp(host)) throw blocked(`${host} is a private address`);
-    return [host];
-  }
-  let addrs: Array<{ address: string }>;
-  try {
-    // node's dns lookup takes no signal and can sit on a threadpool slot forever, so the preflight gets its own clock.
-    addrs = await Promise.race([
-      lookup(host, { all: true }),
-      new Promise<never>((_, reject) => {
-        setTimeout(() => reject(new Error(`dns lookup for ${host} timed out`)), DNS_TIMEOUT_MS).unref();
-      }),
-    ]);
-  } catch {
-    throw new FetchError(`DNS lookup failed for ${host}. Check the URL and your network.`);
-  }
-  if (!allowPrivateNetwork) {
-    const privateHit = addrs.find((a) => isPrivateIp(a.address));
-    if (privateHit) throw blocked(`${host} resolves to a private address`);
-  }
-  if (addrs.length === 0) throw new FetchError(`DNS lookup returned no addresses for ${host}`);
-  return addrs.map((a) => a.address);
-}
-
-/**
- * SSRF guard: model-supplied URLs must not reach loopback, link-local, or private-range addresses (cloud metadata endpoints, intranet services).
- * Checks the scheme, the hostname, literal IPs, and DNS-resolved addresses.
- * `allowPrivateNetwork` (pi-reader.json, default false) skips the private-address
- * checks — the scheme check always applies. This is the fast-fail preflight;
- * the transport enforces the same rule at connect time via guardedLookup.
- */
-export async function assertPublicTarget(
-  url: URL,
-  allowPrivateNetwork: boolean = loadConfig()?.allowPrivateNetwork === true,
-): Promise<void> {
-  if (url.protocol !== "http:" && url.protocol !== "https:") {
-    throw new FetchError(`Unsupported scheme ${url.protocol}//; only http and https are fetchable`);
-  }
-  if (allowPrivateNetwork) return;
-  await resolveValidatedHost(url, false);
-}
-
-/** dns.lookup-shaped callback function (node:dns contract; undici also passes string families). */
-export type LookupFn = (
-  hostname: string,
-  options: { all?: boolean; family?: number | "IPv4" | "IPv6" },
-  callback: (err: (Error & { code?: string }) | null, address?: unknown, family?: number) => void,
-) => void;
-
-/**
- * Wrap a dns.lookup so no address reaches a connection unvalidated: private or
- * loopback answers reject the connect. This closes the DNS-rebinding window —
- * the transport resolves only through this function, so "check then connect"
- * is one lookup by construction and no second, unguarded resolution exists.
- */
-export function guardedLookup(
-  base: LookupFn,
-  allowPrivateNetwork: boolean = loadConfig()?.allowPrivateNetwork === true,
-): LookupFn {
-  return (hostname, options, callback) => {
-    base(hostname, { ...options, all: true }, (err, res) => {
-      if (err) return callback(err);
-      const found = (Array.isArray(res) ? res : res ? [res] : []) as Array<{ address: string; family: number }>;
-      const wanted = options?.family === 4 || options?.family === "IPv4" ? 4
-        : options?.family === 6 || options?.family === "IPv6" ? 6
-        : 0;
-      const usable = found.filter((a) => !wanted || a.family === wanted);
-      if (!allowPrivateNetwork && usable.some((a) => isPrivateIp(a.address))) {
-        return callback(Object.assign(
-          new Error(`Blocked: ${hostname} resolves to a private address`),
-          { code: "ECONNREFUSED" },
-        ));
-      }
-      if (usable.length === 0) {
-        return callback(Object.assign(new Error(`No usable address for ${hostname}`), { code: "ENOTFOUND" }));
-      }
-      if (options?.all) return callback(null, usable as unknown);
-      return callback(null, usable[0]!.address, usable[0]!.family);
-    });
-  };
-}
-
-let guardedAgent: Agent | undefined;
-
-/** Process-wide dispatcher: every fetch resolves DNS through guardedLookup. */
-function guardedDispatcher(): Agent {
-  guardedAgent ??= new Agent({ connect: { lookup: guardedLookup(lookupCb as unknown as LookupFn) as never } });
-  return guardedAgent;
-}
 
 function withTimeout(signal?: AbortSignal): AbortSignal {
   const t = AbortSignal.timeout(TIMEOUT_MS);
@@ -219,21 +94,6 @@ export function withDeadline<T>(
   ]);
 }
 
-export const MAX_REDIRECTS = 8;
-
-const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
-
-/** Resolve a redirect hop; null when the response is not a redirect or has no Location. */
-export function redirectTarget(res: Response, currentUrl: string): URL | null {
-  if (!REDIRECT_STATUSES.has(res.status)) return null;
-  const loc = res.headers.get("location");
-  if (!loc) return null;
-  try {
-    return new URL(loc, currentUrl);
-  } catch {
-    return null;
-  }
-}
 
 /** Read a response body with a hard byte cap — unbounded res.text() is an OOM vector. */
 export async function readBodyCapped(res: Response, cap: number): Promise<string> {
@@ -397,6 +257,32 @@ export async function pdfToText(buf: ArrayBuffer): Promise<string> {
  * Checks for llms.txt first: sites that publish it have already done the extraction for us.
  * Every handler is built on this via defineHandler; specialized handlers override fetch but reuse the same http/extract helpers, so the tested plumbing is shared.
  */
+// ── Bot walls (HTTP-level challenge pages) ──────────────────────────────────
+
+/** HTTP statuses worth a curl rescue with a real Chrome profile — the wall
+ * check commonly fires on the request's header shape, so a retry from curl
+ * passes. Shared with fetch.ts's fetchOne tier (the handlerless fallback). */
+export const BLOCKED_STATUSES = new Set([401, 403, 406, 429, 503]);
+
+/** Challenge-page markers, checked on the raw body. The Cloudflare markers
+ * are tight (challenge pages only); "Just a moment" is trusted only on small
+ * bodies so prose mentions cannot false-positive. */
+export function looksLikeBotWall(text: string): boolean {
+	if (text.includes("_cf_chl_opt") || text.includes("cdn-cgi/challenge-platform")) return true;
+	return text.length < 50_000 && text.includes("Just a moment");
+}
+
+/** One local curl retry with a real Chrome profile. A rescued 200 that is not
+ * itself a wall replaces the transport's body + content type; null means curl
+ * is unavailable, failed, or came back blocked — the caller decides. */
+async function curlRescue(url: URL, ctx: FetchContext): Promise<{ text: string; contentType: string } | null> {
+	const curl = await curlGetText(url.href, { signal: ctx.signal, timeoutMs: 30_000 });
+	if (curl && curl.status === 200 && curl.text.trim().length > 0 && !looksLikeBotWall(curl.text)) {
+		return { text: curl.text, contentType: curl.contentType || "text/html" };
+	}
+	return null;
+}
+
 export const defaultFetch = async (url: URL, ctx: FetchContext): Promise<HandlerResult> => {
   const probes = ctx.mode === "full" ? ["llms-full.txt", "llms.txt"] : url.pathname === "/" ? ["llms.txt"] : [];
   for (const name of probes) {
@@ -409,15 +295,38 @@ export const defaultFetch = async (url: URL, ctx: FetchContext): Promise<Handler
   }
 
   const res = await httpGet(url.href, ctx.signal);
-  const contentType = res.headers.get("content-type") ?? "";
+  let contentType = res.headers.get("content-type") ?? "";
   if (/application\/pdf/i.test(contentType) || /\.pdf$/i.test(url.pathname)) {
     const len = Number(res.headers.get("content-length") ?? 0);
     if (len > DOWNLOAD_CAP) throw new FetchError(`PDF too large (${len} bytes) for ${url.href}`);
     return { kind: "pdf", content: await pdfToText(await res.arrayBuffer()) };
   }
 
-  let text = await readBodyCapped(res, TEXT_CAP);
+  // Bot walls arrive as ordinary HTTP responses — httpGet does not throw on
+  // status, and no status check ever happened here, so the challenge HTML
+  // sharpened into a "successful" article below (openai.com serves its
+  // Cloudflare interstitial this way: header-shape-walled, 403 or 200). The
+  // cure is local: one curl retry with a real Chrome profile (curl-fetch.ts,
+  // same tier fetchOne uses for the handlerless path — no reader service).
+  // When curl cannot beat the wall either, throw with the status so the
+  // Wayback fallback in defaultHandler still applies.
+  let text = res.ok ? await readBodyCapped(res, TEXT_CAP) : "";
+  if (!res.ok) {
+    const rescued = BLOCKED_STATUSES.has(res.status) ? await curlRescue(url, ctx) : null;
+    if (!rescued) throw new FetchError(`HTTP ${res.status} for ${url.href}`, res.status);
+    text = rescued.text;
+    if (rescued.contentType) contentType = rescued.contentType;
+  }
+
   if (/html/i.test(contentType) || /^\s*<(!doctype|html)/i.test(text)) {
+    if (looksLikeBotWall(text)) {
+      // A challenge can also sit behind a 200 (managed challenge). If the
+      // blocked path above already failed the rescue, don't repeat it.
+      const rescued = res.ok ? await curlRescue(url, ctx) : null;
+      if (!rescued) throw new FetchError(`Bot-wall challenge page for ${url.href}`, res.ok ? 403 : res.status);
+      text = rescued.text;
+      if (rescued.contentType) contentType = rescued.contentType;
+    }
     const page = htmlToMarkdown(text, url.href);
     return { kind: "article", title: page.title, content: page.markdown };
   }

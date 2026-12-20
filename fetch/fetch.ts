@@ -22,7 +22,8 @@ import { fetchExaMcp } from "../search/exa-mcp.ts";
 import { resolveHandler, fetchWithHandler } from "./handlers/registry.ts";
 import { extractNextFlightContent } from "./handlers/next-flight.ts";
 import { curlGetText } from "./curl-fetch.ts";
-import { assertPublicTarget, httpGet, readBodyCapped, FetchError, type FetchContext } from "./handlers/handler.ts";
+import { BLOCKED_STATUSES, looksLikeBotWall, httpGet, readBodyCapped, FetchError, type FetchContext } from "./handlers/handler.ts";
+import { assertPublicTarget } from "./handlers/ssrf-guard.ts";
 import { matchTopic } from "./topic.ts";
 import * as cache from "../cache/cache.ts";
 import { join } from "node:path";
@@ -570,9 +571,8 @@ export function normalizeUrl(raw: string): string {
 
 // Total: never throws — failures come back in band via FetchResult.error, so
 // one bad response can't discard the rest of a batch.
-// Bot-wall statuses worth one local curl retry with a real Chrome profile
-// before the page is handed to remote fallback services.
-const BLOCKED_STATUSES = new Set([401, 403, 406, 429, 503]);
+// BLOCKED_STATUSES and looksLikeBotWall live in handler.ts — the two fetch
+// tiers (default handler and the fetchOne fallback) share one wall policy.
 
 async function fetchOne(
   url: string,
@@ -636,7 +636,7 @@ async function fetchOne(
     // installed) rescues many blocked pages without leaving the machine.
     if (BLOCKED_STATUSES.has(res.status)) {
       const curl = await curlGetText(url, { signal, timeoutMs: FETCH_TIMEOUT_MS });
-      if (curl && curl.status === 200 && curl.text.trim().length > 0) {
+      if (curl && curl.status === 200 && curl.text.trim().length > 0 && !looksLikeBotWall(curl.text)) {
         const rescued = await extractFromText(url, curl.contentType || "text/html", curl.text, maxChars);
         if (!rescued.error && rescued.content.trim()) return rescued;
       }

@@ -15,7 +15,7 @@
 // (not for callers).
 
 import { execFile } from "node:child_process";
-import { resolveValidatedHost, MAX_REDIRECTS } from "./handlers/handler.ts";
+import { resolveValidatedHost, MAX_REDIRECTS } from "./handlers/ssrf-guard.ts";
 
 const CHROME_UA =
   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";

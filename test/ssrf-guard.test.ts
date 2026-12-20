@@ -4,7 +4,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { assertPublicTarget } from "../fetch/handlers/handler.ts";
+import { assertPublicTarget } from "../fetch/handlers/ssrf-guard.ts";
 
 test("ssrf: blocks loopback and private literals by default", async () => {
   for (const url of [
@@ -30,7 +30,7 @@ test("ssrf: scheme check applies even when private networks are allowed", async 
 
 // ── guardedLookup: connect-time enforcement (the rebinding closure) ──────────
 
-import { guardedLookup, type LookupFn } from "../fetch/handlers/handler.ts";
+import { guardedLookup, type LookupFn } from "../fetch/handlers/ssrf-guard.ts";
 
 function fakeLookup(
   map: Record<string, Array<{ address: string; family: number }>>,
