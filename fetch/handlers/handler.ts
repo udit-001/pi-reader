@@ -382,11 +382,15 @@ export async function cloneRepo(cloneUrl: string, ctx: FetchContext): Promise<Ha
   return { kind: "repo", content, hasTree: true };
 }
 
-async function pdfToText(buf: ArrayBuffer): Promise<string> {
+export async function pdfToText(buf: ArrayBuffer): Promise<string> {
   // unpdf 1.8's bundled PDF.js calls this ES2026 API despite declaring Node >=22.
   (Math as any).sumPrecise ??= (values: Iterable<number>) => Array.from(values).reduce((sum, n) => sum + n, 0);
   const { extractText, getDocumentProxy } = await import("unpdf");
-  const { text, totalPages } = await extractText(await getDocumentProxy(new Uint8Array(buf)), { mergePages: true });
+  // verbosity 0 = ERRORS only: malformed PDFs otherwise console.warn parser
+  // noise straight into the pi TUI ("getHexString - ignoring invalid
+  // character", "Indexing all PDF objects") while extraction still succeeds.
+  const pdf = await getDocumentProxy(new Uint8Array(buf), { verbosity: 0 });
+  const { text, totalPages } = await extractText(pdf, { mergePages: true });
   return `${text.trim()}\n\n(${totalPages} pages)`;
 }
 
