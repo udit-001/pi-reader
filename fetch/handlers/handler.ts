@@ -67,7 +67,6 @@ const TIMEOUT_MS = 30_000;
  */
 export const FETCH_DEADLINE_MS: Record<FetchMode, number> = { light: 90_000, full: 300_000 };
 
-
 function withTimeout(signal?: AbortSignal): AbortSignal {
   const t = AbortSignal.timeout(TIMEOUT_MS);
   return signal ? AbortSignal.any([signal, t]) : t;
@@ -93,7 +92,6 @@ export function withDeadline<T>(
     }),
   ]);
 }
-
 
 /** Read a response body with a hard byte cap — unbounded res.text() is an OOM vector. */
 export async function readBodyCapped(res: Response, cap: number): Promise<string> {
@@ -257,7 +255,6 @@ export async function pdfToText(buf: ArrayBuffer): Promise<string> {
  * Checks for llms.txt first: sites that publish it have already done the extraction for us.
  * Every handler is built on this via defineHandler; specialized handlers override fetch but reuse the same http/extract helpers, so the tested plumbing is shared.
  */
-// ── Bot walls (HTTP-level challenge pages) ──────────────────────────────────
 
 /** HTTP statuses worth a curl rescue with a real Chrome profile — the wall
  * check commonly fires on the request's header shape, so a retry from curl
@@ -268,19 +265,19 @@ export const BLOCKED_STATUSES = new Set([401, 403, 406, 429, 503]);
  * are tight (challenge pages only); "Just a moment" is trusted only on small
  * bodies so prose mentions cannot false-positive. */
 export function looksLikeBotWall(text: string): boolean {
-	if (text.includes("_cf_chl_opt") || text.includes("cdn-cgi/challenge-platform")) return true;
-	return text.length < 50_000 && text.includes("Just a moment");
+  if (text.includes("_cf_chl_opt") || text.includes("cdn-cgi/challenge-platform")) return true;
+  return text.length < 50_000 && text.includes("Just a moment");
 }
 
 /** One local curl retry with a real Chrome profile. A rescued 200 that is not
  * itself a wall replaces the transport's body + content type; null means curl
  * is unavailable, failed, or came back blocked — the caller decides. */
 async function curlRescue(url: URL, ctx: FetchContext): Promise<{ text: string; contentType: string } | null> {
-	const curl = await curlGetText(url.href, { signal: ctx.signal, timeoutMs: 30_000 });
-	if (curl && curl.status === 200 && curl.text.trim().length > 0 && !looksLikeBotWall(curl.text)) {
-		return { text: curl.text, contentType: curl.contentType || "text/html" };
-	}
-	return null;
+  const curl = await curlGetText(url.href, { signal: ctx.signal, timeoutMs: 30_000 });
+  if (curl && curl.status === 200 && curl.text.trim().length > 0 && !looksLikeBotWall(curl.text)) {
+    return { text: curl.text, contentType: curl.contentType || "text/html" };
+  }
+  return null;
 }
 
 export const defaultFetch = async (url: URL, ctx: FetchContext): Promise<HandlerResult> => {
@@ -302,14 +299,9 @@ export const defaultFetch = async (url: URL, ctx: FetchContext): Promise<Handler
     return { kind: "pdf", content: await pdfToText(await res.arrayBuffer()) };
   }
 
-  // Bot walls arrive as ordinary HTTP responses — httpGet does not throw on
-  // status, and no status check ever happened here, so the challenge HTML
-  // sharpened into a "successful" article below (openai.com serves its
-  // Cloudflare interstitial this way: header-shape-walled, 403 or 200). The
-  // cure is local: one curl retry with a real Chrome profile (curl-fetch.ts,
-  // same tier fetchOne uses for the handlerless path — no reader service).
-  // When curl cannot beat the wall either, throw with the status so the
-  // Wayback fallback in defaultHandler still applies.
+  // httpGet does not throw on status, so a challenge page behind 403 or 200
+  // used to sharpen into an article. Rescue with curl, else throw with status
+  // so the Wayback fallback applies.
   let text = res.ok ? await readBodyCapped(res, TEXT_CAP) : "";
   if (!res.ok) {
     const rescued = BLOCKED_STATUSES.has(res.status) ? await curlRescue(url, ctx) : null;
